@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <net/if.h>
 #include <netlink/genl/genl.h>
 #include <netlink/genl/family.h>
 #include <netlink/genl/ctrl.h>
@@ -1869,42 +1870,73 @@ class NanDataPathPrimitive : public WifiCommand
         return WIFI_SUCCESS;
     }
 
+    /*
+     * Create/delete the NDI with the standard NL80211_CMD_NEW_INTERFACE /
+     * NL80211_CMD_DEL_INTERFACE instead of vendor subcmds. Since kernel 5.12
+     * NL80211_CMD_VENDOR only holds wiphy->mtx (no RTNL), but registering/
+     * unregistering the NDI netdev needs RTNL. The standard cmds have
+     * NL80211_FLAG_NEED_RTNL, and nl80211_del_interface() closes the netdev
+     * without wiphy->mtx held. Same as bcmdhd HAL (ag/19692678, b/226984257).
+     * Driver maps IFTYPE_STATION + "aware*" ifname to an NDI (IS_NDI_IFACE).
+     */
     int createDataPathIfaceRequest(WifiRequest& request, char *iface_name)
     {
-        int result = request.create(GOOGLE_OUI, NAN_SUBCMD_DATA_PATH_IFACE_CREATE);
+        ALOGD("add ifname = %s, iface_type = %d", iface_name, NL80211_IFTYPE_STATION);
+        u32 wlan0_id = if_nametoindex("wlan0");
+        if (!wlan0_id) {
+            ALOGE("%s: Error wlan0 not present\n", __func__);
+            return WIFI_ERROR_UNKNOWN;
+        }
+
+        int result = request.create(NL80211_CMD_NEW_INTERFACE);
         if (result < 0) {
-            ALOGE("%s Failed to create request\n", __func__);
+            ALOGE("failed to create NL80211_CMD_NEW_INTERFACE; result = %d", result);
             return result;
         }
 
-        nlattr *data = request.attr_start(NL80211_ATTR_VENDOR_DATA);
-        result = request.put_string(NAN_ATTRIBUTE_IFACE, (char *)iface_name);
+        result = request.put_u32(NL80211_ATTR_IFINDEX, wlan0_id);
         if (result < 0) {
-            ALOGE("%s: Failed to fill iface, result = %d\n", __func__, result);
+            ALOGE("failed to put NL80211_ATTR_IFINDEX; result = %d", result);
             return result;
         }
 
-        request.attr_end(data);
+        result = request.put_string(NL80211_ATTR_IFNAME, iface_name);
+        if (result < 0) {
+            ALOGE("failed to put NL80211_ATTR_IFNAME = %s; result = %d", iface_name, result);
+            return result;
+        }
+
+        result = request.put_u32(NL80211_ATTR_IFTYPE, NL80211_IFTYPE_STATION);
+        if (result < 0) {
+            ALOGE("failed to put NL80211_ATTR_IFTYPE; result = %d", result);
+            return result;
+        }
+
         return WIFI_SUCCESS;
     }
 
     int deleteDataPathIfaceRequest(WifiRequest& request, char *iface_name)
     {
-        int result = request.create(GOOGLE_OUI, NAN_SUBCMD_DATA_PATH_IFACE_DELETE);
+        ALOGD("delete ifname = %s\n", iface_name);
+
+        int result = request.create(NL80211_CMD_DEL_INTERFACE);
         if (result < 0) {
-            ALOGE("%s: Failed to create request, result = %d\n", __func__, result);
+            ALOGE("failed to create NL80211_CMD_DEL_INTERFACE; result = %d", result);
             return result;
         }
 
-        nlattr *data = request.attr_start(NL80211_ATTR_VENDOR_DATA);
-
-        result = request.put_string(NAN_ATTRIBUTE_IFACE, (char *)iface_name);
+        result = request.put_u32(NL80211_ATTR_IFINDEX, if_nametoindex(iface_name));
         if (result < 0) {
-            ALOGE("%s: Failed to fill iface, result = %d\n", __func__, result);
+            ALOGE("failed to put NL80211_ATTR_IFINDEX = %d; result = %d",
+                    if_nametoindex(iface_name), result);
             return result;
         }
 
-        request.attr_end(data);
+        result = request.put_string(NL80211_ATTR_IFNAME, iface_name);
+        if (result < 0) {
+            ALOGE("failed to put NL80211_ATTR_IFNAME = %s; result = %d", iface_name, result);
+            return result;
+        }
         return WIFI_SUCCESS;
     }
 
@@ -2317,19 +2349,27 @@ class NanDataPathPrimitive : public WifiCommand
     int open()
     {
         WifiRequest request(familyId(), ifaceId());
-        int result = createRequest(request);
-        if (result != WIFI_SUCCESS) {
-            ALOGE("%s: failed to create setup request; result = %d", __func__, result);
-            return result;
-        }
+        bool ndi_exists = (mType == NAN_DATA_PATH_IFACE_CREATE) &&
+                if_nametoindex((char *)reqContext);
 
-        result = requestResponse(request);
-        if (result != WIFI_SUCCESS) {
-            ALOGE("%s: failed to configure setup; result = %d", __func__, result);
-            return result;
+        if (ndi_exists) {
+            /* Nothing to send; don't call requestResponse() with an empty request */
+            ALOGI("%s: %s already exists, skip create\n", __func__, (char *)reqContext);
+        } else {
+            int result = createRequest(request);
+            if (result != WIFI_SUCCESS) {
+                ALOGE("%s: failed to create setup request; result = %d", __func__, result);
+                return result;
+            }
+
+            result = requestResponse(request);
+            if (result != WIFI_SUCCESS) {
+                ALOGE("%s: failed to configure setup; result = %d", __func__, result);
+                return result;
+            }
         }
         ALOGI("NanDataPathPrmitive::request Response\n");
-        if (mType == NAN_DATA_PATH_IFACE_DELETE) {
+        if (mType == NAN_DATA_PATH_IFACE_DELETE || ndi_exists) {
             NanResponseMsg rsp_data;
             memset(&rsp_data, 0, sizeof(NanResponseMsg));
             /* Prepare the NanResponseMsg payload */
